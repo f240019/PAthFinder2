@@ -141,3 +141,282 @@ def run_search(algo, grid, start, goal, hfn, rows, cols):
     if algo == "A*":
         return astar(grid, start, goal, hfn, rows, cols)
     return gbfs(grid, start, goal, hfn, rows, cols)
+
+
+# ── GUI Application ──────────────────────────────────────────────────────────
+
+class PathfindingApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Dynamic Pathfinding Agent")
+        self.configure(bg=C_BG)
+        self.resizable(True, True)
+
+        # Grid state
+        self.rows  = DEFAULT_ROWS
+        self.cols  = DEFAULT_COLS
+        self.grid  = [[0] * self.cols for _ in range(self.rows)]
+        self.start = (0, 0)
+        self.goal  = (self.rows - 1, self.cols - 1)
+        self.mode  = "wall"
+
+        # Control variables
+        self.algo_var    = tk.StringVar(value="GBFS")
+        self.heur_var    = tk.StringVar(value="Manhattan")
+        self.density_var = tk.DoubleVar(value=DEFAULT_DENS * 100)
+        self.row_var     = tk.IntVar(value=DEFAULT_ROWS)
+        self.col_var     = tk.IntVar(value=DEFAULT_COLS)
+        self.dynamic_var = tk.BooleanVar(value=False)
+        self.spawn_var   = tk.DoubleVar(value=5.0)
+        self.speed_var   = tk.IntVar(value=30)
+
+        # Visualisation state
+        self.visited_cells  = set()
+        self.frontier_cells = set()
+        self.path_cells     = []
+        self._path_set      = set()   # O(1) membership check for path
+        self.agent_pos      = None
+
+        # Metrics
+        self.nodes_visited = 0
+        self.path_cost     = 0
+        self.exec_time_ms  = 0.0
+
+        # Animation
+        self._anim_id   = None
+        self._running   = False
+        self._frames    = []
+        self._frame_idx = 0
+        self._anim_path = []
+
+        self._build_ui()
+        self._draw_grid()
+
+    # ── UI ───────────────────────────────────────
+
+    def _build_ui(self):
+        self.canvas_frame = tk.Frame(self, bg=C_BG)
+        self.canvas_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=4, pady=4)
+
+        self.panel = tk.Frame(self, bg=C_PANEL, width=280)
+        self.panel.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 4), pady=4)
+        self.panel.pack_propagate(False)
+
+        self.h_scroll = tk.Scrollbar(self.canvas_frame, orient=tk.HORIZONTAL)
+        self.v_scroll = tk.Scrollbar(self.canvas_frame, orient=tk.VERTICAL)
+        self.canvas = tk.Canvas(
+            self.canvas_frame, bg=C_EMPTY,
+            xscrollcommand=self.h_scroll.set,
+            yscrollcommand=self.v_scroll.set,
+            highlightthickness=0
+        )
+        self.h_scroll.config(command=self.canvas.xview)
+        self.v_scroll.config(command=self.canvas.yview)
+        self.h_scroll.pack(side=tk.BOTTOM, fill=tk.X)
+        self.v_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        self.canvas.bind("<Button-1>",  self._on_click)
+        self.canvas.bind("<B1-Motion>", self._on_drag)
+        self.canvas.bind("<Button-3>",  self._on_rclick)
+        self.canvas.bind("<B3-Motion>", self._on_rdrag)
+
+        self._section("GRID SETTINGS")
+        self._spin("Rows",       self.row_var,     MIN_GRID, MAX_GRID)
+        self._spin("Cols",       self.col_var,     MIN_GRID, MAX_GRID)
+        self._scale("Obstacle %", self.density_var, 0, 70, 1)
+        row = tk.Frame(self.panel, bg=C_PANEL)
+        row.pack(fill=tk.X, padx=8, pady=3)
+        self._btn(row, "Apply Grid", self._apply_grid,   side=tk.LEFT)
+        self._btn(row, "Gen Map",    self._generate_map, side=tk.LEFT)
+        self._btn(row, "Clear",      self._clear_grid,   side=tk.LEFT)
+
+        self._section("EDIT MODE")
+        self._build_mode_btns()
+
+        self._section("ALGORITHM")
+        af = tk.Frame(self.panel, bg=C_PANEL)
+        af.pack(fill=tk.X, padx=8, pady=2)
+        for algo in ("GBFS", "A*"):
+            tk.Radiobutton(
+                af, text=algo, variable=self.algo_var, value=algo,
+                bg=C_PANEL, fg=C_TEXT, activebackground=C_BTN_A,
+                activeforeground=C_TEXT, selectcolor=C_BTN,
+                indicatoron=0, relief=tk.FLAT, padx=10, pady=4, cursor="hand2"
+            ).pack(side=tk.LEFT, padx=2)
+
+        self._section("HEURISTIC")
+        hf = tk.Frame(self.panel, bg=C_PANEL)
+        hf.pack(fill=tk.X, padx=8, pady=2)
+        for h in ("Manhattan", "Euclidean"):
+            tk.Radiobutton(
+                hf, text=h, variable=self.heur_var, value=h,
+                bg=C_PANEL, fg=C_TEXT, activebackground=C_BTN_A,
+                activeforeground=C_TEXT, selectcolor=C_BTN,
+                indicatoron=0, relief=tk.FLAT, padx=6, pady=4, cursor="hand2"
+            ).pack(side=tk.LEFT, padx=1)
+
+        self._section("ANIMATION")
+        self._scale("Speed (ms)", self.speed_var, 10, 300, 10)
+
+        self._section("DYNAMIC MODE")
+        tk.Checkbutton(
+            self.panel, text="Enable Dynamic Obstacles",
+            variable=self.dynamic_var, bg=C_PANEL, fg=C_TEXT,
+            activebackground=C_BTN_A, activeforeground=C_TEXT,
+            selectcolor=C_BTN, cursor="hand2"
+        ).pack(anchor=tk.W, padx=8, pady=2)
+        self._scale("Spawn % / step", self.spawn_var, 0, 25, 1)
+
+        self._section("CONTROLS")
+        ctrl = tk.Frame(self.panel, bg=C_PANEL)
+        ctrl.pack(fill=tk.X, padx=8, pady=4)
+        self._btn(ctrl, "▶  Start", self._start_search, side=tk.TOP, pady=2, fill=tk.X)
+        self._btn(ctrl, "⏹  Stop",  self._stop_search,  side=tk.TOP, pady=2, fill=tk.X)
+        self._btn(ctrl, "↺  Reset", self._reset,         side=tk.TOP, pady=2, fill=tk.X)
+
+        self._section("METRICS")
+        self.lbl_nodes  = self._metric("Nodes Visited", "0")
+        self.lbl_cost   = self._metric("Path Cost",     "0")
+        self.lbl_time   = self._metric("Exec Time (ms)","0.00")
+        self.lbl_status = self._metric("Status",        "Idle")
+
+        self._section("LEGEND")
+        for colour, label in [
+            (C_START, "Start"), (C_GOAL,    "Goal"),
+            (C_WALL,  "Wall"),  (C_FRONT,   "Frontier"),
+            (C_VISITED,"Visited"),(C_AGENT,  "Agent"),
+            (C_PATH,  "Path"),
+        ]:
+            lf = tk.Frame(self.panel, bg=C_PANEL)
+            lf.pack(anchor=tk.W, padx=8, pady=1)
+            tk.Label(lf, bg=colour, width=2, height=1).pack(side=tk.LEFT, padx=(0, 4))
+            tk.Label(lf, text=label, bg=C_PANEL, fg=C_TEXT,
+                     font=("Consolas", 9)).pack(side=tk.LEFT)
+
+    def _build_mode_btns(self):
+        mf = tk.Frame(self.panel, bg=C_PANEL)
+        mf.pack(fill=tk.X, padx=8, pady=2)
+        self._mode_btns = {}
+        for label, val in [("Wall", "wall"), ("Start", "start"), ("Goal", "goal")]:
+            b = tk.Button(
+                mf, text=label, bg=C_BTN, fg=C_TEXT,
+                activebackground=C_BTN_A, activeforeground=C_TEXT,
+                relief=tk.FLAT, padx=8, pady=4, cursor="hand2",
+                command=lambda v=val: self._set_mode(v)
+            )
+            b.pack(side=tk.LEFT, padx=2)
+            self._mode_btns[val] = b
+        self._highlight_mode()
+
+    def _set_mode(self, val):
+        self.mode = val
+        self._highlight_mode()
+
+    def _highlight_mode(self):
+        for val, btn in self._mode_btns.items():
+            btn.configure(
+                bg=C_ACCENT if val == self.mode else C_BTN,
+                fg="#1e1e2e" if val == self.mode else C_TEXT
+            )
+
+    # ── Widget helpers ────────────────────────────
+
+    def _section(self, title):
+        tk.Label(self.panel, text=title, bg=C_PANEL, fg=C_ACCENT,
+                 font=("Consolas", 9, "bold"), anchor=tk.W
+                 ).pack(fill=tk.X, padx=8, pady=(10, 0))
+        ttk.Separator(self.panel).pack(fill=tk.X, padx=8, pady=1)
+
+    def _btn(self, parent, text, cmd, side=tk.LEFT, pady=1, fill=None):
+        b = tk.Button(parent, text=text, command=cmd,
+                      bg=C_BTN, fg=C_TEXT, activebackground=C_BTN_A,
+                      activeforeground=C_TEXT, relief=tk.FLAT,
+                      padx=8, pady=4, cursor="hand2", font=("Consolas", 9))
+        kw = dict(side=side, pady=pady, padx=2)
+        if fill:
+            kw["fill"] = fill
+        b.pack(**kw)
+        return b
+
+    def _spin(self, label, var, mn, mx):
+        f = tk.Frame(self.panel, bg=C_PANEL)
+        f.pack(fill=tk.X, padx=8, pady=2)
+        tk.Label(f, text=label, bg=C_PANEL, fg=C_TEXT,
+                 width=12, anchor=tk.W, font=("Consolas", 9)).pack(side=tk.LEFT)
+        tk.Spinbox(f, textvariable=var, from_=mn, to=mx, width=5,
+                   bg=C_BTN, fg=C_TEXT, buttonbackground=C_BTN_A,
+                   relief=tk.FLAT, font=("Consolas", 9)).pack(side=tk.LEFT)
+
+    def _scale(self, label, var, mn, mx, res):
+        f = tk.Frame(self.panel, bg=C_PANEL)
+        f.pack(fill=tk.X, padx=8, pady=2)
+        tk.Label(f, text=label, bg=C_PANEL, fg=C_TEXT,
+                 anchor=tk.W, font=("Consolas", 9)).pack(side=tk.LEFT)
+        tk.Label(f, textvariable=var, bg=C_PANEL, fg=C_ACCENT,
+                 width=4, font=("Consolas", 9)).pack(side=tk.RIGHT)
+        tk.Scale(self.panel, variable=var, from_=mn, to=mx, resolution=res,
+                 orient=tk.HORIZONTAL, bg=C_PANEL, fg=C_TEXT,
+                 troughcolor=C_BTN, highlightthickness=0, showvalue=False
+                 ).pack(fill=tk.X, padx=8)
+
+    def _metric(self, label, initial):
+        f = tk.Frame(self.panel, bg=C_PANEL)
+        f.pack(fill=tk.X, padx=8, pady=1)
+        tk.Label(f, text=label + ":", bg=C_PANEL, fg=C_TEXT,
+                 anchor=tk.W, width=15, font=("Consolas", 9)).pack(side=tk.LEFT)
+        var = tk.StringVar(value=initial)
+        tk.Label(f, textvariable=var, bg=C_PANEL, fg=C_ACCENT,
+                 anchor=tk.W, font=("Consolas", 9, "bold")).pack(side=tk.LEFT)
+        return var
+
+    # ── Grid drawing ──────────────────────────────
+
+    def _draw_grid(self):
+        self.canvas.delete("all")
+        w = self.cols * CELL_SIZE
+        h = self.rows * CELL_SIZE
+        self.canvas.config(scrollregion=(0, 0, w, h))
+        for r in range(self.rows):
+            for c in range(self.cols):
+                self._draw_cell(r, c)
+        for r in range(self.rows + 1):
+            self.canvas.create_line(0, r * CELL_SIZE, w, r * CELL_SIZE,
+                                    fill=C_GRID_LN, tags="gridline")
+        for c in range(self.cols + 1):
+            self.canvas.create_line(c * CELL_SIZE, 0, c * CELL_SIZE, h,
+                                    fill=C_GRID_LN, tags="gridline")
+
+    def _cell_colour(self, r, c):
+        pos = (r, c)
+        if pos == self.start:          return C_START
+        if pos == self.goal:           return C_GOAL
+        if self.grid[r][c] == 1:       return C_WALL
+        if pos == self.agent_pos:      return C_AGENT
+        if pos in self._path_set:      return C_PATH
+        if pos in self.frontier_cells: return C_FRONT
+        if pos in self.visited_cells:  return C_VISITED
+        return C_EMPTY
+
+    def _draw_cell(self, r, c):
+        x1 = c * CELL_SIZE + 1
+        y1 = r * CELL_SIZE + 1
+        x2 = x1 + CELL_SIZE - 2
+        y2 = y1 + CELL_SIZE - 2
+        tag = f"cell_{r}_{c}"
+        self.canvas.delete(tag)
+        self.canvas.create_rectangle(x1, y1, x2, y2,
+                                     fill=self._cell_colour(r, c),
+                                     outline="", tags=tag)
+        if (r, c) == self.start:
+            self.canvas.create_text((x1+x2)//2, (y1+y2)//2, text="S",
+                                    fill="#1e1e2e", font=("Consolas", 10, "bold"), tags=tag)
+        elif (r, c) == self.goal:
+            self.canvas.create_text((x1+x2)//2, (y1+y2)//2, text="G",
+                                    fill="#1e1e2e", font=("Consolas", 10, "bold"), tags=tag)
+
+    def _full_redraw(self):
+        for r in range(self.rows):
+            for c in range(self.cols):
+                self._draw_cell(r, c)
+
