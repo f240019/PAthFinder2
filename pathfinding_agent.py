@@ -420,3 +420,246 @@ class PathfindingApp(tk.Tk):
             for c in range(self.cols):
                 self._draw_cell(r, c)
 
+    # ── Canvas interaction ────────────────────────
+
+    def _cell_at(self, event):
+        x = self.canvas.canvasx(event.x)
+        y = self.canvas.canvasy(event.y)
+        c, r = int(x // CELL_SIZE), int(y // CELL_SIZE)
+        return (r, c) if 0 <= r < self.rows and 0 <= c < self.cols else (None, None)
+
+    def _on_click(self,  event): self._edit(*self._cell_at(event), erase=False)
+    def _on_drag(self,   event): self._edit(*self._cell_at(event), erase=False)
+    def _on_rclick(self, event): self._edit(*self._cell_at(event), erase=True)
+    def _on_rdrag(self,  event): self._edit(*self._cell_at(event), erase=True)
+
+    def _edit(self, r, c, erase):
+        if r is None:
+            return
+        pos = (r, c)
+        if self.mode == "start":
+            old, self.start = self.start, pos
+            self._draw_cell(*old)
+            self._draw_cell(r, c)
+            self.lbl_status.set("Start moved")
+        elif self.mode == "goal":
+            old, self.goal = self.goal, pos
+            self._draw_cell(*old)
+            self._draw_cell(r, c)
+            self.lbl_status.set("Goal moved")
+        else:
+            if pos in (self.start, self.goal):
+                return
+            self.grid[r][c] = 0 if erase else 1
+            self._draw_cell(r, c)
+
+    # ── Grid management ───────────────────────────
+
+    def _apply_grid(self):
+        self._stop_search()
+        self.rows  = max(MIN_GRID, min(MAX_GRID, self.row_var.get()))
+        self.cols  = max(MIN_GRID, min(MAX_GRID, self.col_var.get()))
+        self.grid  = [[0] * self.cols for _ in range(self.rows)]
+        self.start = (0, 0)
+        self.goal  = (self.rows - 1, self.cols - 1)
+        self._reset_viz()
+        self._draw_grid()
+        self.lbl_status.set("Grid applied")
+
+    def _generate_map(self):
+        self._stop_search()
+        density = self.density_var.get() / 100.0
+        self.grid = [[0] * self.cols for _ in range(self.rows)]
+        for r in range(self.rows):
+            for c in range(self.cols):
+                if (r, c) not in (self.start, self.goal):
+                    self.grid[r][c] = 1 if random.random() < density else 0
+        self._reset_viz()
+        self._draw_grid()
+        self.lbl_status.set("Map generated")
+
+    def _clear_grid(self):
+        self._stop_search()
+        self.grid = [[0] * self.cols for _ in range(self.rows)]
+        self._reset_viz()
+        self._draw_grid()
+        self.lbl_status.set("Grid cleared")
+
+    def _reset_viz(self):
+        self.visited_cells  = set()
+        self.frontier_cells = set()
+        self.path_cells     = []
+        self._path_set      = set()
+        self.agent_pos      = None
+        self._set_metrics(0, 0, 0.0)
+        self.lbl_status.set("Idle")
+
+    def _reset(self):
+        self._stop_search()
+        self._reset_viz()
+        self._full_redraw()
+
+    # ── Search & animation ────────────────────────
+
+    def _start_search(self):
+        if self._running:
+            return
+        self._stop_search()
+        self._reset_viz()
+        self._full_redraw()
+
+        hfn  = HEURISTICS[self.heur_var.get()]
+        algo = self.algo_var.get()
+
+        t0 = time.perf_counter()
+        path, visited, frontiers, nv, cost = run_search(
+            algo, self.grid, self.start, self.goal, hfn, self.rows, self.cols
+        )
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        self._set_metrics(nv, cost, elapsed)
+
+        if not path:
+            self.lbl_status.set("No path found!")
+            messagebox.showwarning("No Path", "No path exists between Start and Goal.")
+            return
+
+        # Build animation frames: visit → frontier → path → agent walk
+        self._frames = []
+        fh_iter = iter(frontiers)
+        for node in visited:
+            self._frames.append(("visit", node))
+            try:
+                self._frames.append(("frontier", next(fh_iter)))
+            except StopIteration:
+                pass
+        self._frames.append(("path", path))
+        for idx in range(len(path)):
+            self._frames.append(("agent", idx))
+
+        self._frame_idx = 0
+        self._anim_path = path
+        self._running   = True
+        self.lbl_status.set("Animating…")
+        self._tick()
+
+    def _tick(self):
+        if not self._running:
+            return
+        if self._frame_idx >= len(self._frames):
+            self.lbl_status.set("Done ✓")
+            self._running = False
+            return
+
+        kind, data = self._frames[self._frame_idx]
+        self._frame_idx += 1
+
+        if kind == "visit":
+            if data not in (self.start, self.goal):
+                self.visited_cells.add(data)
+                self._draw_cell(*data)
+
+        elif kind == "frontier":
+            # Clear stale frontier highlights
+            for n in self.frontier_cells:
+                if n not in self.visited_cells and n not in (self.start, self.goal):
+                    self._draw_cell(*n)
+            self.frontier_cells = set(data) - self.visited_cells
+            for n in self.frontier_cells:
+                if n not in (self.start, self.goal):
+                    self._draw_cell(*n)
+
+        elif kind == "path":
+            self.path_cells = data
+            self._path_set  = set(data)
+            self.frontier_cells = set()
+            for n in data:
+                self._draw_cell(*n)
+
+        elif kind == "agent":
+            old_pos        = self.agent_pos
+            self.agent_pos = self._anim_path[data]
+            if old_pos is not None:
+                self._draw_cell(*old_pos)   # always restore old cell's real colour
+            self._draw_cell(*self.agent_pos)
+
+            if self.dynamic_var.get():
+                self._maybe_spawn(data)
+
+        self._anim_id = self.after(self.speed_var.get(), self._tick)
+
+    def _maybe_spawn(self, agent_idx):
+        if random.random() > self.spawn_var.get() / 100.0:
+            return
+
+        free = [
+            (r, c)
+            for r in range(self.rows)
+            for c in range(self.cols)
+            if self.grid[r][c] == 0
+            and (r, c) not in (self.start, self.goal, self.agent_pos)
+        ]
+        if not free:
+            return
+
+        r, c = random.choice(free)
+        self.grid[r][c] = 1
+        self._draw_cell(r, c)
+
+        # Replan only if new wall blocks remaining path
+        remaining = set(self._anim_path[agent_idx:])
+        if (r, c) in remaining:
+            self._replan(agent_idx)
+
+    def _replan(self, agent_idx):
+        if self.agent_pos is None:
+            return
+        hfn  = HEURISTICS[self.heur_var.get()]
+        algo = self.algo_var.get()
+
+        t0 = time.perf_counter()
+        path, _, _, nv, cost = run_search(
+            algo, self.grid, self.agent_pos, self.goal, hfn, self.rows, self.cols
+        )
+        extra_ms = (time.perf_counter() - t0) * 1000.0
+
+        if not path:
+            self._stop_search()
+            self.lbl_status.set("Re-plan failed – path blocked!")
+            messagebox.showwarning("Replanning Failed",
+                                   "All paths to the goal are now blocked!")
+            return
+
+        # Accumulate metrics across re-plans (fixed: single assignment)
+        self._set_metrics(
+            self.nodes_visited + nv,
+            cost,
+            self.exec_time_ms + extra_ms
+        )
+        self.lbl_status.set("Re-planned!")
+
+        self._anim_path = path
+        self.path_cells = path
+        self._path_set  = set(path)
+
+        # Replace remaining frames with the new agent walk
+        new_frames = [("agent", i) for i in range(len(path))]
+        self._frames = self._frames[:self._frame_idx] + new_frames
+        self._full_redraw()
+
+    def _stop_search(self):
+        if self._anim_id:
+            self.after_cancel(self._anim_id)
+            self._anim_id = None
+        self._running = False
+
+    def _set_metrics(self, nv, cost, ms):
+        self.nodes_visited = nv
+        self.path_cost     = cost
+        self.exec_time_ms  = ms
+        self.lbl_nodes.set(str(nv))
+        self.lbl_cost.set(str(cost))
+        self.lbl_time.set(f"{ms:.2f}")
+
+
+if __name__ == "__main__":
+    PathfindingApp().mainloop()
